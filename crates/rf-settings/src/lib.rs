@@ -2058,6 +2058,9 @@ pub struct Settings {
     pub copy_verify: CopyVerify,
     /// The highlighted answer when a copy or move meets names that already exist (Settings > Files > Copy and move).
     pub conflict_primary: ConflictPrimary,
+    /// The "name already exists" question opens as the dialog in the middle of the window, wherever the progress shows
+    /// (issues 1524 and 4288: on the status bar's strip it was missed).
+    pub conflict_in_dialog: bool,
     /// The format a picture from the clipboard is saved in when pasted as a file (issue 2795).
     pub paste_image_format: PasteImageFormat,
     /// A copy into a WSL distribution leaves no "file:Zone.Identifier" file beside it (the download mark Windows writes there as a
@@ -3170,6 +3173,7 @@ impl Default for Settings {
             fast_recycle: true,
             copy_verify: CopyVerify::Off,
             conflict_primary: ConflictPrimary::KeepBoth,
+            conflict_in_dialog: false,
             paste_image_format: PasteImageFormat::Png,
             wsl_drop_zone: false,
             copy_speed_limit: 0,
@@ -3795,20 +3799,36 @@ impl Settings {
         })
     }
 
-    /// Reads the file. With `set_aside_bad` an unreadable or broken file is moved aside (so the next save does not overwrite what
-    /// the user may want to repair); a reader that is not the owner of the file leaves it where it is.
+    /// Reads the file. With `set_aside_bad` a broken file is moved aside (so the next save does not overwrite what the user may want to
+    /// repair); a reader that is not the owner of the file leaves it where it is.
     pub fn read_file(set_aside_bad: bool) -> FileRead {
         let Some(p) = path() else { return FileRead::Missing };
-        let text = match rf_core::read_config(&p) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileRead::Missing,
-            Err(e) => {
-                // unreadable (not UTF-8, locked): keep it aside rather than overwrite it
-                log::warn!("settings: {e}");
-                if set_aside_bad {
-                    rf_core::backup_corrupt(&p);
+        // (the owner starts with what this gives, so it waits longer for a file another program holds: an antivirus right after an update)
+        Self::read_file_at(&p, set_aside_bad, std::time::Duration::from_secs(if set_aside_bad { 2 } else { 0 }))
+    }
+
+    /// [`Self::read_file`] of the file at `p`, waiting up to `patience` more while something holds it.
+    fn read_file_at(p: &std::path::Path, set_aside_bad: bool, patience: std::time::Duration) -> FileRead {
+        let began = std::time::Instant::now();
+        let text = loop {
+            match rf_core::read_config(p) {
+                Ok(t) => break t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileRead::Missing,
+                // not UTF-8: as broken as a typo, keep it aside rather than overwrite it
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    log::warn!("settings: {e}");
+                    if set_aside_bad {
+                        rf_core::backup_corrupt(p);
+                    }
+                    return FileRead::Bad;
                 }
-                return FileRead::Bad;
+                Err(_) if began.elapsed() < patience => {}
+                // held by another program, not broken: it stays where it is, and a save writes only what changed into it. It used to be
+                // moved aside here, and every setting was back at its default (issue 5938)
+                Err(e) => {
+                    log::warn!("settings: the file cannot be read now ({e}); it is left as it is");
+                    return FileRead::Bad;
+                }
             }
         };
         match Self::parse_lenient(text.trim_start_matches('\u{feff}')) {
@@ -3818,7 +3838,7 @@ impl Settings {
                 // keep the file aside, start with defaults
                 log::warn!("settings: {e}");
                 if set_aside_bad {
-                    rf_core::backup_corrupt(&p);
+                    rf_core::backup_corrupt(p);
                 }
                 FileRead::Bad
             }
@@ -4146,6 +4166,45 @@ pub fn app_dir() -> Option<std::path::PathBuf> {
         return Some(d);
     }
     dirs::config_dir().map(|d| d.join("rustyfiles"))
+}
+
+#[cfg(all(test, windows))]
+mod locked_file_tests {
+    use super::{FileRead, Settings};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+
+    /// Issue 5938: a settings file that another program held for a moment was taken for a broken one and moved aside.
+    #[test]
+    fn a_held_settings_file_is_waited_for_and_never_moved_aside() {
+        let d = std::env::temp_dir().join(format!("rf-settings-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("settings.toml");
+        std::fs::write(&p, "sidebar_width = 311.0\n").unwrap();
+        // (nobody else may read it, but it could be renamed: FILE_SHARE_DELETE)
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(4).open(&p).unwrap();
+
+        let held = hold();
+        assert!(matches!(Settings::read_file_at(&p, true, Duration::ZERO), FileRead::Bad));
+        assert!(p.exists(), "moved aside");
+        drop(held);
+
+        let held = hold();
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(held);
+        });
+        let FileRead::Read(s) = Settings::read_file_at(&p, true, Duration::from_secs(20)) else { panic!("not waited for") };
+        assert_eq!(s.sidebar_width, 311.0);
+        let_go.join().unwrap();
+
+        // a file that really is broken still goes aside
+        std::fs::write(&p, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(matches!(Settings::read_file_at(&p, true, Duration::ZERO), FileRead::Bad));
+        assert!(!p.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 #[cfg(test)]
