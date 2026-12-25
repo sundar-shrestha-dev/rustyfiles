@@ -37,12 +37,12 @@ Before the first commit on the Mac, set the address GitHub shows, so that a priv
 | `main` | The fork's main. Behind upstream; not changed by this work |
 | `community-fixes` | Upstream of 25 December, 19 open community pull requests, and the four fixes below |
 | `mac-work` | `community-fixes` and this note. Mac experiments go here |
-| `fix-5483-folder-of-pdfs` | One fix, one commit, ready for a pull request |
-| `fix-5899-one-permission-question` | One fix, one commit, ready for a pull request |
-| `fix-5976-bin-takes-turns` | One fix, one commit. Another contributor's #6056 is open for the same issue |
-| `fix-5073-phone-cut` | One fix, one commit. Not tried with a real phone |
+| `fix-5483-folder-of-pdfs` | Pull request #6068, open |
+| `fix-5899-one-permission-question` | Pull request #6069, open |
+| `fix-5976-bin-takes-turns` | No pull request: another contributor's #6056 is open for the same issue |
+| `fix-5073-phone-cut` | Pull request #6070, open. Not tried with a real phone |
 
-No pull request has been opened. For one from the Mac, start a new branch from `upstream/main`, not from `mac-work`: one change each.
+A new commit on one of the three `fix-` branches with a pull request shows up in it. For one from the Mac, start a new branch from `upstream/main`, not from `mac-work`: one change each.
 
 ## The four Windows fixes, and what they mean for the Mac
 
@@ -77,4 +77,4 @@ starting, and look for an open issue or pull request upstream first:
   `community-fixes` changes only a test in `rf-core`.
 - Two tests fail on the Windows PC for reasons of that PC or of upstream, not of these changes: the address bar test that expects no
   `Z:` drive, and `rf-glass`, which crashes when its tests run together (on clean upstream too).
-- Nothing is pushed to `gelenmedya/rustyfiles`, and no pull request or comment is sent, without the owner saying so.
+- Nothing is pushed to `gelenmedya/rustyfiles`, and no further pull request or comment is sent, without the owner saying so.
