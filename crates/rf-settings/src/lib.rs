@@ -1395,6 +1395,8 @@ pub struct Settings {
     /// The file's details under its preview (type, size, dates, location, the hash button). Asked for on the rustyfiles Discord: "Hope
     /// the Properties can have an option to hide".
     pub preview_details: bool,
+    /// The preview pane lists what is in the selected folder (issue 4163). Off.
+    pub preview_folder_contents: bool,
     pub preview_autoplay_video: bool,
     pub preview_narrow_mode: NarrowPreviewMode,
     pub renderer: RendererPref,
@@ -1537,6 +1539,11 @@ pub struct Settings {
     /// Programs (lower-case names, "myapp.exe") whose Open / Save windows stay Windows' own (issue 371). Added with the dialog's
     /// own button, removed in Settings › Advanced; mirrored to the file the dialog DLL reads (`rf_dialog::proto::windows_apps_path`).
     pub dialog_windows_apps: Vec<String>,
+    /// Built-in programs turned off again (lower-case names, issue 3325): the ones in
+    /// `rf_dialog::proto::BUILT_IN_WINDOWS_APPS` that keep Windows' dialog by default, but that this user asked to get the rustyfiles
+    /// picker back anyway. Empty by default, so every built-in starts on Windows' dialog (`picker::windows_app_lines`).
+    pub dialog_windows_off: Vec<String>,
+
     /// Last window placement: [x, y, width, height, maximized (0/1)].
     pub window: Option<[f32; 5]>,
     /// Display UUID and the normal window's origin relative to that display.
@@ -1747,6 +1754,10 @@ pub struct Settings {
     pub thumb_sharp_pixels: bool,
     /// In the grid, sliding the pointer over a video's tile goes through its pictures. Off by default.
     pub tile_flip: bool,
+    /// A sound file's tile in the grid shows its waveform instead of its cover or its type's icon. Off by default.
+    pub sound_waves: bool,
+    /// With `sound_waves`: the sound plays while the pointer rests on its tile. Off by default.
+    pub sound_hover_play: bool,
     pub backdrop: BackdropPref,
     /// "ClearType text" with the Solid material: its windows are opaque, and so are solid menus' windows, so that GPUI draws their
     /// text with ClearType (it does only in an opaque window). Off: Mica under the palette's opaque colour, as Solid always had.
@@ -2167,6 +2178,9 @@ pub struct Settings {
     pub index_excluded: Vec<String>,
     /// Folders left out of the folder history: a visit to one or to anything below it is not recorded (issue 5722).
     pub history_excluded: Vec<String>,
+    /// The folder names the index leaves out by itself ("appdata", "node_modules", …) that are indexed after all (issue 1230).
+    /// Empty: none.
+    pub index_let_in: Vec<String>,
     /// Hard drives (disks with a seek penalty) in the name index too: off by default, walking one is minutes of audible seeking.
     pub index_hard_drives: bool,
     /// The drive letters the name index covers, when the user chose them one by one ("C", "Z:").
@@ -2532,6 +2546,9 @@ pub struct Settings {
     pub dock_hyperisland_hide_music_fullscreen: bool,
     /// A middle click on a window's card in the hover preview asks that window to close, as on Windows' taskbar (off).
     pub dock_preview_middle_close: bool,
+    /// A middle click on a running app's icon in the middle island ends the app's task, as the app menu's "End task" row does,
+    /// instead of opening another instance (off; issue 4209). A pinned app that is not running still opens another instance.
+    pub dock_middle_click_end_task: bool,
     /// A middle click on a running app's icon in the dock asks the window used last to close instead of starting another
     /// instance (off).
     pub dock_middle_click_close: bool,
@@ -2939,6 +2956,7 @@ impl Default for Settings {
             dialog_folders: Default::default(),
             dialog_last_folders: Default::default(),
             dialog_windows_apps: Vec::new(),
+            dialog_windows_off: Vec::new(),
             window: None,
             window_display: None,
             date_format: DatePref::Application,
@@ -3017,6 +3035,8 @@ impl Default for Settings {
             thumb_app_badge: false,
             thumb_sharp_pixels: false,
             tile_flip: false,
+            sound_waves: false,
+            sound_hover_play: false,
             props_size: None,
             app_icon: None,
             backdrop: BackdropPref::Mica,
@@ -3115,6 +3135,7 @@ impl Default for Settings {
             before_bundle: None,
             tab_terminal_button: true,
             preview_details: true,
+            preview_folder_contents: false,
             preview_autoplay_video: false,
             preview_narrow_mode: NarrowPreviewMode::Hide,
             renderer: RendererPref::Auto,
@@ -3197,6 +3218,7 @@ impl Default for Settings {
             name_index: true,
             index_excluded: Vec::new(),
             history_excluded: Vec::new(),
+            index_let_in: Vec::new(),
             index_hard_drives: false,
             index_drives: Vec::new(),
             index_clouds: Vec::new(),
@@ -3329,6 +3351,7 @@ impl Default for Settings {
             dock_hyperisland_lock_keys: false,
             dock_hyperisland_hide_music_fullscreen: false,
             dock_preview_middle_close: false,
+            dock_middle_click_end_task: false,
             dock_middle_click_close: false,
             dock_app_menu: true,
             dock_app_menu_hidden: Vec::new(),

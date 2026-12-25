@@ -3402,6 +3402,7 @@ impl Workspace {
                 // Key-up may be delivered to a different application after switching away.
                 this.parent_backspace.reset();
                 end_tab_walk(&mut this.tab_uses());
+                crate::sound_tiles::stop(cx);
             }
             // (a drag picture left on the screen after a drag goes when rustyfiles comes to the front: issue 80)
             if window.is_window_active() {
@@ -5411,10 +5412,23 @@ impl Workspace {
         crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
+    /// Windows' icon for a row of [`Self::crumb_menu`], once it has come: this drive's, or a plain folder's.
+    fn crumb_picture(&self, drive: Option<&Path>, cx: &mut Context<Self>) -> Option<std::sync::Arc<gpui::RenderImage>> {
+        self.images.update(cx, |images, cx| match drive {
+            Some(root) => images.shell_icon_ui(&root.to_string_lossy(), 16, cx),
+            None => {
+                let folder = rf_core::Entry::new("folder", rf_core::EntryKind::Dir, 0, 0, 0, 0x10);
+                images.windows_icon(Path::new(""), &folder, crate::image_cache::row_icon_px(), cx)
+            }
+        })
+    }
+
     /// Breadcrumb chevron: pick a subfolder of `dir` (or a drive when `dir` is None).
     fn crumb_menu(&mut self, dir: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let is_drives = dir.is_none();
         let dir_shown = dir.clone();
+        // (in the Explorer look the rows have Windows' own icons, as the rest of that look has: issue 3419)
+        let windows_icons = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         // List on a worker (can stall on network/optical drives); the shell thread only shows the menu.
         let listing = cx.background_spawn(async move {
             let mut entries: Vec<(String, PathBuf)> = match &dir {
@@ -5449,7 +5463,12 @@ impl Workspace {
                         .into_iter()
                         .map(|(n, path)| {
                             let me = me.clone();
-                            let icon = if is_drives { MenuIcon::Lucide(L::HardDrive) } else { folder.clone() };
+                            let picture = if windows_icons { this.crumb_picture(is_drives.then_some(path.as_path()), cx) } else { None };
+                            let icon = match picture {
+                                Some(im) => MenuIcon::Image(im),
+                                None if is_drives => MenuIcon::Lucide(L::HardDrive),
+                                None => folder.clone(),
+                            };
                             Item::action(n, icon, move |w, cx| {
                                 let p = path.clone();
                                 let _ = me.update(cx, |ws, cx| ws.navigate(Location::Path(p), w, cx));
@@ -5468,6 +5487,16 @@ impl Workspace {
 
     /// The pointer came onto the arrow of `dir`: when the menu of another arrow is open, this arrow's menu takes its place.
     fn crumb_hovered(&mut self, dir: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        // (the menu's pictures are asked for now, so that they are at hand when it opens: it is built once)
+        if cx.global::<crate::settings::Settings>().windows_file_explorer_theme {
+            let drives: Vec<PathBuf> = if dir.is_none() { self.places.read(cx).drives.iter().map(|d| d.root.clone()).collect() } else { Vec::new() };
+            for root in &drives {
+                self.crumb_picture(Some(root), cx);
+            }
+            if dir.is_some() {
+                self.crumb_picture(None, cx);
+            }
+        }
         let other_open = self.crumb_open.as_ref().is_some_and(|(shown, view)| *shown != dir && crate::fluent_menu::is_showing(view, cx));
         if other_open {
             self.crumb_menu(dir, window, cx);
@@ -5520,6 +5549,8 @@ impl Workspace {
     /// Boşluk: DirectLook'a (ayrı süreç) aç/kapat iletisi. DirectLook kapalıyken bir şey yapmaz.
     fn toggle_quick_look(&mut self, cx: &mut Context<Self>) {
         use std::sync::atomic::Ordering;
+        // (the preview plays the sound itself)
+        crate::sound_tiles::stop(cx);
         #[cfg(windows)]
         if self.active_tab().read(cx).cloud_file().is_some() {
             return self.request_cloud_preview(cloud_preview::Action::Space, cx);
@@ -11043,35 +11074,11 @@ impl Workspace {
         let drives: Vec<_> = drives.into_iter().filter(|d| if is_net(d) { !net_folded } else { !drives_folded }).collect();
         let drive_places = if drives_folded { Vec::new() } else { drive_places };
         let mut net_drive_rows: Vec<AnyElement> = Vec::new();
-        let space_numbers = cx.global::<crate::settings::Settings>().sidebar_drive_space;
-        let free_numbers = cx.global::<crate::settings::Settings>().sidebar_drive_free;
-        let bars = cx.global::<crate::settings::Settings>().sidebar_drive_bars;
+        let space = DriveSpace::of(cx.global::<crate::settings::Settings>());
         for (i, d) in drives.into_iter().enumerate() {
             let loc = Location::Path(d.root.clone());
             let active = cur == loc;
-            let frac = d.used_fraction();
-            // (the bar can be switched off, discussion 830; the numbers then stand alone under the name)
-            let cloud_mount = crate::places::is_google_drive_mount(&d);
-            let bar = if cloud_mount {
-                space_numbers.then(|| div().mt(px(2.)).text_xs().text_color(p.text_tertiary).child(t!("Bulut kotası için Google One’a bakın")).into_any_element())
-            } else { (d.total > 0 && (bars || space_numbers)).then(|| {
-                let line = div()
-                    .mt(px(5.))
-                    .h(px(2.))
-                    .w_full()
-                    .rounded_full()
-                    .bg(p.pressed)
-                    .child(div().h_full().rounded_full().bg(if frac > 0.9 { p.danger } else { p.accent }).w(relative(frac)));
-                if !space_numbers {
-                    return line.into_any_element();
-                }
-                // (issue 167: "together with the visual size and usage bars, also numbers (example "238/500 GB")")
-                v_flex()
-                    .w_full()
-                    .when(bars, |c| c.child(line))
-                    .child(div().mt(px(2.)).text_xs().text_color(p.text_tertiary).whitespace_nowrap().child(drive_space_text(d.total, d.free, free_numbers)))
-                    .into_any_element()
-            }) };
+            let bar = space.lines(&d, p);
             let row = self.sidebar_item(
                 ("sb-drive", i).into(),
                 places::drive_icon(&d),
@@ -16001,6 +16008,54 @@ mod ring_tests {
         assert_eq!(tabbar_step(9, 4, "left"), Some(2), "a ring past the last tab (one closed) starts from the last");
         assert_eq!(tabbar_step(0, 4, "up"), None);
         assert_eq!(tabbar_step(0, 0, "right"), None);
+    }
+}
+
+/// What the settings say of a drive's space under its name in the sidebar: in the Drives section and at the folder tree's roots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DriveSpace {
+    bars: bool,
+    numbers: bool,
+    /// The numbers say the free space instead of the used one.
+    free: bool,
+}
+
+impl DriveSpace {
+    fn of(s: &crate::settings::Settings) -> Self {
+        Self { bars: s.sidebar_drive_bars, numbers: s.sidebar_drive_space, free: s.sidebar_drive_free }
+    }
+
+    /// Whether this drive has the bar and whether it has the line of text (the numbers, or the word on a cloud drive's quota).
+    fn shown(self, d: &rf_win::drives::Drive) -> (bool, bool) {
+        if crate::places::is_google_drive_mount(d) {
+            return (false, self.numbers);
+        }
+        (d.total > 0 && self.bars, d.total > 0 && self.numbers)
+    }
+
+    /// The bar (it can be switched off, discussion 830) and the numbers (issue 167) of this drive, or nothing.
+    fn lines(self, d: &rf_win::drives::Drive, p: &Palette) -> Option<AnyElement> {
+        let (bar, text) = self.shown(d);
+        let frac = d.used_fraction();
+        let cloud = crate::places::is_google_drive_mount(d);
+        let words = || if cloud { t!("Bulut kotası için Google One’a bakın").to_string() } else { drive_space_text(d.total, d.free, self.free) };
+        (bar || text).then(|| {
+            v_flex()
+                .w_full()
+                .when(bar, |c| {
+                    c.child(
+                        div()
+                            .mt(px(5.))
+                            .h(px(2.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(p.pressed)
+                            .child(div().h_full().rounded_full().bg(if frac > 0.9 { p.danger } else { p.accent }).w(relative(frac))),
+                    )
+                })
+                .when(text, |c| c.child(div().mt(px(2.)).text_xs().text_color(p.text_tertiary).when(!cloud, |t| t.whitespace_nowrap()).child(words())))
+                .into_any_element()
+        })
     }
 }
 

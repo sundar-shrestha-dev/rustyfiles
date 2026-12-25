@@ -5278,6 +5278,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     )));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
+        L::FolderOpen,
+        t!("Önizlemede klasör içeriği"),
+        Some(t!("Seçilen klasörün içindeki dosya ve klasörleri önizleme panelinde listeler")),
+        sw("preview-folder-contents", p, s.preview_folder_contents, |s, v| s.preview_folder_contents = v),
+    )));
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
         L::Play,
         t!("Videolar kendiliğinden oynasın"),
         Some(t!("Önizleme panelinde seçilen video dosyaları kendiliğinden oynamaya başlar")),
@@ -5481,6 +5488,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Klasör geçmişine alınmayacak klasör"),
         &s.history_excluded,
         |s| &mut s.history_excluded,
+        None,
     )));
     let (bar_hidden, bar_extra) = (s.toolbar_hidden.clone(), s.toolbar_extra.clone());
     let commands = s.toolbar_commands.clone();
@@ -6332,6 +6340,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     };
     let (list_thumbs, badge, badge_corner, app_badge) = (s.list_thumbnails, s.video_badge, s.video_badge_corner, s.thumb_app_badge);
     let sharp_pixels = s.thumb_sharp_pixels;
+    let (waves, hover_play) = (s.sound_waves, s.sound_hover_play);
     let (placeholder, preview_placeholder) = (s.windows_placeholder_icons, s.windows_preview_icons);
     #[cfg(windows)]
     let hide_folders = s.hide_folder_thumbnails;
@@ -6391,6 +6400,22 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     t!("Çok küçük resimlerin pikselleri keskin"),
                     Some(t!("Kenarı en çok 128 piksel olan resimler (piksel sanatı, oyun dokuları) kutucuklarında bulanıklaşmadan büyütülür")),
                     switch("thumb-sharp-pixels", &pp, sharp_pixels, move |_, cx| settings::update(cx, |s| s.thumb_sharp_pixels = !sharp_pixels)),
+                )),
+                Kid::of(sub(
+                    &pp,
+                    t!("Seslerin dalga biçimi"),
+                    Some(t!("Izgarada, ses dosyalarının kutucuğunda. Çalma açıkken dalga biçimi boyunca ilerleyerek seste ileri geri gidebilirsiniz.")),
+                    // (two switches as one choice, as the videos' play mark above)
+                    dropdown(
+                        "sound-waves",
+                        &pp,
+                        if !waves { 0u8 } else if hover_play { 2 } else { 1 },
+                        vec![(0u8, t!("Yok").to_string()), (1, t!("Göster").to_string()), (2, t!("Göster ve işaretçi üzerindeyken çal").to_string())],
+                        |s, v| {
+                            s.sound_waves = v != 0;
+                            s.sound_hover_play = v == 2;
+                        },
+                    ),
                 )),
                 Kid::free(sub(
                     &pp,
@@ -8913,6 +8938,35 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             })
             .detach();
         });
+        // The built-ins (issue 3325): programs whose picker read Windows' dialog by default because the wrapper failed inside
+        // them. Each carries a switch: off, the program gets the rustyfiles picker again (the mirror in picker.rs drops it from
+        // the file the DLL reads). The list starts empty, so every built-in starts on.
+        let off = s.dialog_windows_off.clone();
+        let built_ins: Vec<String> = rustyfiles_dialog::proto::BUILT_IN_WINDOWS_APPS.iter().map(|a| a.to_lowercase()).collect();
+        let built_in_rows: Vec<AnyElement> = built_ins
+            .iter()
+            .enumerate()
+            .map(|(i, app)| {
+                let key = app.clone();
+                let on = !off.iter().any(|o| o.eq_ignore_ascii_case(app));
+                sub(
+                    &pp,
+                    app.trim_end_matches(".exe"),
+                    Some(t!("Bu programda Windows'un Aç / Kaydet penceresi açılır.")),
+                    switch(("dlg-built-in", i), &pp, on, move |_, cx| {
+                        let key = key.clone();
+                        crate::settings::update(cx, move |s| {
+                            if s.dialog_windows_off.iter().any(|o| o.eq_ignore_ascii_case(&key)) {
+                                s.dialog_windows_off.retain(|o| !o.eq_ignore_ascii_case(&key));
+                            } else {
+                                s.dialog_windows_off.push(key);
+                                s.dialog_windows_off.sort();
+                            }
+                        });
+                    }),
+                )
+            })
+            .collect();
         let list = expander(
             "dlg-windows-apps",
             p,
@@ -8921,7 +8975,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             None,
             Some(add),
             move || {
-                apps.iter()
+                let mut rows = built_in_rows;
+                rows.extend(apps.iter()
                     .enumerate()
                     .map(|(i, app)| {
                         let key = app.clone();
@@ -8935,7 +8990,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                             }),
                         )
                     })
-                    .collect()
+                    .collect::<Vec<AnyElement>>());
+                rows
             },
             cx,
         );
@@ -9938,6 +9994,40 @@ fn name_index_status() -> String {
     s
 }
 
+/// The folder names the index leaves out by itself, one switch each: on is left out (issue 1230). None on Linux.
+fn index_names(p: &Palette, s: &Settings) -> Option<AnyElement> {
+    let names = rf_win::nameindex::optional_excluded_names();
+    if names.is_empty() {
+        return None;
+    }
+    let mut rows = v_flex().py_1().child(div().pl(px(56.)).pr_4().py_1().text_xs().text_color(p.text_secondary).child(t!(
+        "Bu adlardaki klasörler her sürücüde dizinin dışında kalır. Birini kapatırsanız içindekiler de aramada bulunur; dizin büyür ve yeniden hazırlanır."
+    )));
+    for &name in names {
+        let left_out = !s.index_let_in.iter().any(|n| n.eq_ignore_ascii_case(name));
+        rows = rows.child(
+            h_flex()
+                .min_h(px(40.))
+                .pl(px(56.))
+                .pr_4()
+                .gap_3()
+                .items_center()
+                .child(Icon::new(L::FolderX).size(icon::SM).text_color(p.text_secondary))
+                .child(div().flex_1().min_w_0().text_sm().child(if name == "appdata" { "AppData" } else { name }))
+                .child(switch(ElementId::Name(SharedString::from(format!("idx-name-{name}"))), p, left_out, move |_, cx| {
+                    settings::update(cx, |s| {
+                        if left_out {
+                            s.index_let_in.push(name.to_string());
+                        } else {
+                            s.index_let_in.retain(|n| !n.eq_ignore_ascii_case(name));
+                        }
+                    });
+                })),
+        );
+    }
+    Some(rows.into_any_element())
+}
+
 /// The folders left out of the search index: the user's (removable) and the built-in ones.
 fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
     let defaults = rf_win::nameindex::default_excluded_names().join(", ");
@@ -9954,11 +10044,12 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
         t!("Dizine alınmayacak klasör"),
         &s.index_excluded,
         |s| &mut s.index_excluded,
+        index_names(p, s),
     )
 }
 
 /// A list of folders, each removable, under a title with "Add folder…": the index's exclusions and the folder history's
-/// (issue 5722).
+/// (issue 5722). `more` comes under the list.
 fn folder_list(
     p: &Palette,
     (rm_id, add_id): (&'static str, &'static str),
@@ -9967,6 +10058,7 @@ fn folder_list(
     pick_title: &'static str,
     dirs: &[String],
     of: fn(&mut Settings) -> &mut Vec<String>,
+    more: Option<AnyElement>,
 ) -> AnyElement {
     let mut list = v_flex().py_1();
     for (i, dir) in dirs.iter().enumerate() {
@@ -10029,6 +10121,7 @@ fn folder_list(
                 })),
         )
         .when(!dirs.is_empty(), |d| d.child(div().h(px(1.)).bg(p.divider)).child(list))
+        .when_some(more, |d, more| d.child(div().h(px(1.)).bg(p.divider)).child(more))
         .into_any_element()
 }
 

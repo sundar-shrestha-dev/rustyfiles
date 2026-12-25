@@ -72,6 +72,11 @@ impl RenameInput {
         self.state().read(cx).value()
     }
 
+    /// The text the last edit took out ([`InputState::replaced`]).
+    pub(crate) fn replaced(&self, cx: &App) -> Option<SharedString> {
+        self.state().read(cx).replaced()
+    }
+
     pub(crate) fn insert(&self, text: String, window: &mut Window, cx: &mut App) {
         self.state().update(cx, |s, cx| s.insert(text, window, cx));
     }
@@ -3377,7 +3382,7 @@ impl FolderView {
             let e = &self.entries[ei as usize];
             let selected = self.selected.contains(&ei);
             let heat = heat_now.and_then(|now| entry_heat(e, now, p.dark));
-            let picture = row_icons.render(&self.images, self.parent_of(ei), e, None, cx);
+            let picture = self.row_picture(&row_icons, ei, None, cx);
             let overlay = self.overlay_of(ei, row_icons.side, cx);
             let e = &self.entries[ei as usize];
             let is_dir = e.is_dir();
@@ -3460,7 +3465,8 @@ impl FolderView {
                     .on_mouse_up(MouseButton::Left, cx.listener(move |this, ev: &MouseUpEvent, _, cx| this.on_row_mouse_up(vi, ev, cx)))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| this.on_row_right_down(vi, None, window, cx)),
+                        // (the menu waits for the release, as in the other layouts, so that the right button can drag too: issue 4254)
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_right_down(vi, ev.position, window, cx)),
                     )
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers.shift, ev.position, cx)))
                     .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, is_dir, &p, Some(cx.entity().downgrade())))
@@ -5915,6 +5921,26 @@ impl FolderView {
         });
     }
 
+    /// "Make default for subfolders" (issue 3590): this folder's layout and Details columns become
+    /// the default its subfolders open with, until one of them is given a layout of its own. A
+    /// subfolder's own remembered layout still wins inside it, and this folder's own remembered
+    /// layout (set before or after) covers only this folder: the default is what the folders
+    /// inside it get. With one layout everywhere (`sync_layout`) there is no folder default to
+    /// set, since every folder already shares that one.
+    pub fn make_folder_default(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = own_layout_key(self.location()) else { return };
+        let columns = if self.own_cols.is_some() { self.own_cols.clone() } else { crate::layouts::columns(&p, cx) };
+        crate::layouts::set_default(&p, crate::layouts::FolderDefault { layout: self.layout_now(), columns }, cx);
+    }
+
+    /// "Remove folder default" (issue 3590): drops this folder's default, and with it every
+    /// subfolder's inheritance from it. A subfolder's own remembered layout and any default a
+    /// deeper folder handed down are left as they are.
+    pub fn remove_folder_default(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = own_layout_key(self.location()) else { return };
+        crate::layouts::remove_default(&p, cx);
+    }
+
     /// Settings › the default row or icon size changed: a folder shown with the defaults (no layout of its own) takes the new size
     /// now, not only when it is opened again (issue 878: "no visible effect").
     ///
@@ -6047,11 +6073,17 @@ impl FolderView {
 
     fn apply_folder_layout_inner(&mut self, cx: &mut Context<Self>) {
         self.pending_layout_properties = None;
-        // the folder's own Details columns, when it keeps its own layout (issues 755, 1084)
+        // the folder's own Details columns, when it keeps its own layout (issues 755, 1084); else
+        // the columns of the nearest folder default above this one that hands columns down
+        // (issue 3590): a folder's own remembered columns above cover only that folder, and a
+        // default without columns of its own leaves these as they were
         self.own_cols = (!cx.global::<crate::settings::Settings>().sync_layout)
             .then(|| own_layout_key(self.location()))
             .flatten()
-            .and_then(|p| crate::layouts::columns(&p, cx))
+            .and_then(|p| match crate::layouts::columns(&p, cx) {
+                Some(c) => Some(c),
+                None => crate::layouts::covering_default_columns(&p, cx),
+            })
             .map(|mut c| {
                 c.follow_settings(&cx.global::<crate::settings::Settings>().columns);
                 c
@@ -6157,9 +6189,23 @@ enum KnownKind {
 fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (crate::layouts::FolderLayout, bool) {
     match crate::layouts::get(p, cx) {
             Some(l) => (l, false),
-            // Adaptive, like Explorer's folder types: Pictures and Videos as a grid, Downloads
-            // newest first in date groups (the rest is decided once the folder is listed)
-            None if s.default_view == crate::settings::DefaultView::Adaptive && known_kind(p).is_some() => {
+            // the nearest folder above this one that hands a default down (issue 3590): a folder's
+            // own remembered layout above covers only itself, so this is consulted only when there
+            // is none, and it stands ahead of the Settings default and the adaptive choice
+            None => match crate::layouts::covering_default(p, cx) {
+                Some((_, d)) => (d.layout, false),
+                None => folder_layout_from_settings(p, s),
+            },
+        }
+}
+
+/// The layout a folder with no remembered layout of its own and no folder default above it opens
+/// with: the Settings default, with the adaptive choice for a known kind of folder (Explorer's
+/// folder types). Split out of `folder_layout_for` (issue 3590) so the folder-default arm reads
+/// as one line; the behaviour is unchanged.
+fn folder_layout_from_settings(p: &Path, s: &crate::settings::Settings) -> (crate::layouts::FolderLayout, bool) {
+    match s.default_view {
+        crate::settings::DefaultView::Adaptive if known_kind(p).is_some() => {
                 let grid = known_kind(p) != Some(KnownKind::Downloads);
                 (
                     crate::layouts::FolderLayout {
@@ -6179,7 +6225,7 @@ fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (
                     false,
                 )
             }
-            None => (
+            _ => (
                 crate::layouts::FolderLayout {
                     view: match s.default_view {
                         crate::settings::DefaultView::Grid => 1,
@@ -7514,15 +7560,24 @@ impl FolderView {
         };
         // the pixels the picture's box has on this screen: a picture that comes bigger is made to fit them (issue 253)
         let box_px = (f32::from(visual_px) * window.scale_factor()).ceil() as u32;
+        // Settings › "Sound waveforms": a sound's waveform in place of its cover; its type's icon while that is read
+        let sound = (thumbs_on && style != GridStyle::List && cx.global::<crate::settings::Settings>().sound_waves && crate::sound_tiles::is_sound(e))
+            .then(|| self.path_of(ei))
+            .flatten()
+            .filter(|path| !rf_win::ftp::is_remote(path) && !crate::archive_view::is_browsable_path(path));
         let thumb = parent.and_then(|d| {
             self.images.update(cx, |c, cx| {
-                if thumbs_on {
+                if thumbs_on && sound.is_none() {
                     c.thumbnail_fit(d, e, thumb_px, box_px, cx)
                 } else {
                     // (the tile's own size: the 32 px list icon stretched over a tile was blurred, issue 253)
                     c.icon_sized(d, e, thumb_px, cx)
                 }
             })
+        });
+        let thumb = thumb.or_else(|| {
+            let root = self.drive_root(ei)?.to_string_lossy();
+            self.images.update(cx, |c, cx| c.shell_icon(&root, thumb_px, cx))
         });
         // an item of a shell folder with no file on disk (a phone's, through Windows' portable devices): the shell's own picture of it
         // by its parsing name, a photo's or a video's thumbnail as Explorer shows it (issue 1192: only the type's icon was drawn)
@@ -7575,6 +7630,11 @@ impl FolderView {
                 let side = visual_px * icon::TILE_FALLBACK;
                 (icons::loading_icon(side, p.dark, (!placeholder).then_some(cat)), side, (visual_px, visual_px))
             }
+        };
+        let wave = sound.and_then(|path| crate::sound_tiles::tile(path, e, visual_px, &p, cx.entity_id(), cx));
+        let (visual, drawn_px, pic) = match wave {
+            Some(wave) => (wave, visual_px, (visual_px, visual_px)),
+            None => (visual, drawn_px, pic),
         };
         let visual = faded(visual, dim, drawn_px);
         // a video's thumbnail looked like a picture's: a small play mark in its corner (issue 452)
@@ -7788,6 +7848,7 @@ impl FolderView {
             f.push(format::datetime(e.modified_ms));
             f
         });
+        let fact_line = |t: String| div().text_xs().line_height(px(CARD_FACT_LINE)).text_color(p.text_secondary).whitespace_nowrap().overflow_hidden().text_ellipsis().child(t);
         // Settings › "Size under the name" (discussion 529): a file's size, a folder's when it is known
         let size_line = (style == GridStyle::Tiles && !renaming_here && crate::settings::tile_size_line())
             .then(|| if e.is_dir() { card_dir_size.clone() } else { Some(format::size(e.size)) })
@@ -7821,11 +7882,13 @@ impl FolderView {
                 .items_center()
                 .children(list_check)
                 .child(div().size(icon_box).flex_shrink_0().relative().flex().items_center().justify_center().child(visual).when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))))
-                .child(
+                .child({
+                let cards = style == GridStyle::Cards;
                 // the box grows both ways, by its border and padding, so the text keeps the name's place and the name's width
                 // (grown only to the left, it was 5 px too narrow and the box scrolled a name that still fitted: issue 1778)
-                row_rename_frame(p.card_bg, p.accent)
-                    .flex_1()
+                let name_box = row_rename_frame(p.card_bg, p.accent)
+                    // (on a card it stands for the name's line alone, and reaches a little above and below it)
+                    .map(|d| if cards { d.flex_none().my((px(CARD_NAME_LINE) - RENAME_SLOT) / 2.) } else { d.flex_1() })
                     .h(RENAME_SLOT)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // several items renamed at once: the right button inserts a number or a date (issue 435)
@@ -7843,8 +7906,15 @@ impl FolderView {
                     }))
                     // a press anywhere else applies the new name, as in Explorer (issue 180)
                     .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                    .child(inp.render_single(RenameSize::label(list_text), px(RENAME_TEXT_LIFT))),
-            )
+                    // (that line is centered in the box, a row's name sits 1 px higher)
+                    .child(inp.render_single(RenameSize::label(list_text), px(if cards { RENAME_TEXT_LIFT - 1. } else { RENAME_TEXT_LIFT })));
+                if cards {
+                    // the card's other lines stay: without them the name jumped to the middle of the card (issue 4760)
+                    v_flex().flex_1().min_w_0().gap(px(CARD_LINE_GAP)).child(name_box).children(facts.unwrap_or_default().into_iter().map(fact_line))
+                } else {
+                    name_box
+                }
+            })
         } else {
             match style {
             // (compact: the 4 px around the picture, the gap under it and half the cell's padding go, see COMPACT_TILE_SAVE)
@@ -7871,7 +7941,7 @@ impl FolderView {
                         .gap(px(CARD_LINE_GAP))
                         // (with Explorer's measures the name is in the list's 12 px and not heavier, as Explorer's Content and Tiles views write it)
                         .child(div().map(|d| if crate::settings::explorer_metrics() { d.text_size(px(12.)) } else { d.text_sm().font_weight(FontWeight::MEDIUM) }).line_height(px(CARD_NAME_LINE)).whitespace_nowrap().overflow_hidden().text_ellipsis().when_some(name_color, |d, c| d.text_color(c)).when(dim, |d| d.opacity(0.6)).on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true)).child(name_text.clone()))
-                        .children(facts.unwrap_or_default().into_iter().map(|t| div().text_xs().line_height(px(CARD_FACT_LINE)).text_color(p.text_secondary).whitespace_nowrap().overflow_hidden().text_ellipsis().child(t))),
+                        .children(facts.unwrap_or_default().into_iter().map(fact_line)),
                 )
                 .children(mark),
             GridStyle::List => h_flex()
@@ -8024,7 +8094,7 @@ impl FolderView {
             .on_mouse_up(MouseButton::Left, cx.listener(move |this, ev: &MouseUpEvent, _, cx| this.on_row_mouse_up(vi, ev, cx)))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_right_down(vi, Some(ev.position), window, cx)),
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_right_down(vi, ev.position, window, cx)),
             )
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers.shift, ev.position, cx)))
             .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade())))
@@ -8110,6 +8180,8 @@ impl FolderView {
         cx.stop_propagation();
         crate::hover_tip::press(cx);
         crate::flip_tiles::stop(cx);
+        // (a press may be the start of a drag, or open the file in its own player)
+        crate::sound_tiles::stop(cx);
         // (a press on an item of a window that is not in front leaves it there until the press is not a drag: issue 169)
         rf_win::press_activate::press_on_item();
         // before anything changes: was this the only selected item, in a focused, active list?
@@ -8443,6 +8515,7 @@ impl FolderView {
     /// in, and "select on hover" hears only the tile's own coming and going.
     fn cell_hover(&mut self, vi: usize, on: bool, sliced: bool, hover_select: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.flip_hover(vi, on, window, cx);
+        self.sound_hover(vi, on, window, cx);
         if !sliced {
             self.item_hover(vi, on, window, cx);
             if hover_select {
@@ -8486,6 +8559,24 @@ impl FolderView {
             crate::flip_tiles::leave(&path, cx);
         } else if window.is_window_active() && self.renaming.is_none() {
             crate::flip_tiles::enter(path, f32::from(window.mouse_position().x), cx.entity_id(), cx);
+        }
+    }
+
+    /// Settings › "Sound waveforms", with playing: the sound under the pointer (`sound_tiles`).
+    fn sound_hover(&self, vi: usize, on: bool, window: &Window, cx: &mut Context<Self>) {
+        let s = cx.global::<crate::settings::Settings>();
+        if !s.sound_waves || !s.sound_hover_play || self.grid_style == GridStyle::List {
+            return;
+        }
+        let Some(&ei) = self.visible.get(vi) else { return };
+        if !crate::sound_tiles::is_sound(&self.entries[ei as usize]) {
+            return;
+        }
+        let Some(path) = self.path_of(ei) else { return };
+        if !on {
+            crate::sound_tiles::leave(&path, cx);
+        } else if window.is_window_active() && self.renaming.is_none() && !QUICK_LOOK_OPEN.load(Ordering::Relaxed) {
+            crate::sound_tiles::enter(path, cx.entity_id(), cx);
         }
     }
 
@@ -9628,6 +9719,23 @@ impl FolderView {
         self.places.update(cx, |p, cx| p.refresh(cx));
     }
 
+    /// The drive an item of a shell folder is (This PC lists them). It has no folder it stands in, so a picture asked for by folder and
+    /// name never came, and the drives under This PC were drawn as plain folders (issue 3419).
+    fn drive_root(&self, ei: u32) -> Option<&Path> {
+        if !matches!(self.location(), Location::Shell { .. }) {
+            return None;
+        }
+        let path = self.shell_items.get(ei as usize)?.fs_path.as_deref()?;
+        is_drive_root(path).then_some(path)
+    }
+
+    /// The icon of a row of a list (Details, Columns).
+    fn row_picture(&self, icons: &icons::RowIcons, ei: u32, animated_row: Option<usize>, cx: &mut Context<Self>) -> AnyElement {
+        self.drive_root(ei)
+            .and_then(|root| icons.drive(&self.images, root, cx))
+            .unwrap_or_else(|| icons.render(&self.images, self.parent_of(ei), &self.entries[ei as usize], animated_row, cx))
+    }
+
     /// The icon the list shows for `path`, one of the selected rows, once it has come (Windows' icon of its type).
     pub(crate) fn row_icon_of(&self, path: &Path, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let ei = self.selected.iter().copied().find(|&i| self.path_of(i).as_deref() == Some(path))?;
@@ -10161,8 +10269,8 @@ impl FolderView {
         self.show_context_menu(true, window, cx);
     }
 
-    /// `at`: where the press was, when the list follows the button (a drag, or the menu on the release); `None` opens the menu now.
-    fn on_row_right_down(&mut self, vi: usize, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+    /// `at`: where the press was. The list follows the button from there: a drag, or the menu on the release.
+    fn on_row_right_down(&mut self, vi: usize, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         crate::hover_tip::press(cx);
         self.hover_pick = None;
@@ -10181,10 +10289,7 @@ impl FolderView {
             }
         }
         cx.notify();
-        match at {
-            Some(at) => self.right_press = on.map(|ei| (at, ei)),
-            None => self.show_context_menu(false, window, cx),
-        }
+        self.right_press = on.map(|ei| (at, ei));
     }
 
     // ---------- opening ----------
@@ -10246,6 +10351,7 @@ impl FolderView {
         if e.is_dir() {
             return false;
         }
+        crate::sound_tiles::stop(cx);
         crate::workspace::show_in_quick_look(path, e.size);
         cx.notify();
         true
@@ -10440,6 +10546,8 @@ impl FolderView {
     }
 
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
+        // (Enter: the file may be the one that plays under the pointer)
+        crate::sound_tiles::stop(cx);
         // Home's recent item, from rustyfiles' menu on it
         if let Some(path) = self.home_target() {
             if path.is_dir() {
@@ -11404,7 +11512,7 @@ impl FolderView {
             // (hidden, a cloud file not on this PC, or cut: issue 201)
             let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && self.is_cut(ei));
             let name: SharedString = crate::rtl::display_text(&self.row_label(e, ext, renamed.as_ref())).into();
-            let picture = row_icons.render(&self.images, self.parent_of(ei), e, Some(ei as usize), cx);
+            let picture = self.row_picture(&row_icons, ei, Some(ei as usize), cx);
             let overlay = self.overlay_of(ei, row_icons.side, cx);
             let e = &self.entries[ei as usize];
             let git_state = self.git.as_ref().and_then(|g| rf_win::git::state_for_child(g, self.parent_of(ei)?, &e.name));
@@ -11663,7 +11771,7 @@ impl FolderView {
                     MouseButton::Right,
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                         if details_right_click_hits_item(names_only, renaming_row, this.hits_name(ei, ev.position)) {
-                            this.on_row_right_down(vi, Some(ev.position), window, cx);
+                            this.on_row_right_down(vi, ev.position, window, cx);
                         }
                     }),
                 )
@@ -12322,6 +12430,7 @@ impl FolderView {
                     // (the tiles move under a still pointer: the hovered tile is found again by the next move, `grid_hover`)
                     .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
                         crate::flip_tiles::stop(cx);
+                        crate::sound_tiles::stop(cx);
                         if this.grid_hover.take().is_some() {
                             cx.notify();
                         }
@@ -14327,6 +14436,9 @@ mod tile_tests {
         assert_eq!(typing_starts_search(true, true, false, false, false), None);
 
         let mtp_item = ShellChild { name: "IMG_1.jpg".into(), parsing: "::{x}\\1".into(), is_folder: false, fs_path: None, size: Some(1), modified_ms: Some(1), created_ms: None };
+        for (path, drive) in [("C:\\", true), ("d:", true), (r"C:\Users", false), (r"\\server\share", false), ("", false)] {
+            assert_eq!(super::is_drive_root(std::path::Path::new(path)), drive, "{path}");
+        }
         assert!(!shell_items_have_paths(&[]));
         assert!(!shell_items_have_paths(std::slice::from_ref(&mtp_item)));
         let disk_backed = ShellChild { fs_path: Some(PathBuf::from(r"C:\Users\me\Pictures\IMG_1.jpg")), ..mtp_item.clone() };
@@ -14425,6 +14537,14 @@ fn acted_on_of(selected: &HashSet<u32>, cursor_acts: bool, under_cursor: Option<
         v.extend(rest);
     }
     v
+}
+
+/// Whether this is the root of a drive with a letter (`C:\`). Not a share, which has no folder above it either: Windows' picture of
+/// it would ask the network.
+fn is_drive_root(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    b.first().is_some_and(u8::is_ascii_alphabetic) && matches!(&b[1..], b":" | b":\\")
 }
 
 fn shell_items_have_paths(items: &[rf_win::shellfolder::ShellChild]) -> bool {
