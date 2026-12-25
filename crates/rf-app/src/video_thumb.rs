@@ -253,7 +253,7 @@ impl Pool {
     fn new(spawn: Box<Spawner>, permits: usize, limit: Duration, recycle_after: Duration) -> Pool {
         Pool {
             what: "video",
-            takes: handles,
+            takes: is_for_video,
             spawn,
             free: Mutex::new((0..permits).map(|_| None).collect()),
             turn: Condvar::new(),
@@ -460,6 +460,12 @@ pub fn register() {
     rf_win::thumbs::set_outside_shell(shell_picture);
 }
 
+/// Whether a path is for the video helpers: [`handles`], and not a folder of such a name (`folder.mp4`). The helper asks the shell for a
+/// folder's picture, and a provider that crashed there would count against the videos (issue 5483).
+fn is_for_video(path: &Path) -> bool {
+    handles(path) && !path.is_dir()
+}
+
 /// Whether the helper asks the shell for this path's picture: a folder's preview or a PDF's page, nothing else.
 pub fn is_for_shell(path: &Path) -> bool {
     path.is_dir() || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
@@ -497,7 +503,7 @@ mod tests {
     #[test]
     fn a_folder_whose_provider_ends_the_helper_keeps_its_icon_and_the_next_is_drawn() {
         let dir = std::env::temp_dir().join(format!("rf-shell-helper-{}", std::process::id()));
-        let (bad, good) = (dir.join("bad"), dir.join("good"));
+        let (bad, good) = (dir.join("bad"), dir.join("good.mp4"));
         std::fs::create_dir_all(&bad).unwrap();
         std::fs::create_dir_all(&good).unwrap();
         let started = std::sync::Arc::new(AtomicU32::new(0));
@@ -515,7 +521,7 @@ mod tests {
             Duration::from_secs(2),
             RECYCLE_AFTER,
         );
-        assert!(pool.make(&good, 64).is_none() && started.load(Ordering::SeqCst) == 0, "the video helper takes no folder");
+        assert!(pool.make(&good, 64).is_none() && started.load(Ordering::SeqCst) == 0, "the video helper takes no folder, whatever its name");
         pool.takes = is_for_shell;
         assert!(pool.make(&bad, 64).is_none());
         assert!(pool.make(&good, 64).is_some());
