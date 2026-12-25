@@ -39,7 +39,7 @@ Before the first commit on the Mac, set the address GitHub shows, so that a priv
 | `mac-work` | `community-fixes` and this note. Mac experiments go here |
 | `fix-5483-folder-of-pdfs` | Pull request #6068, open |
 | `fix-5899-one-permission-question` | Pull request #6069, open |
-| `fix-5976-bin-takes-turns` | No pull request: another contributor's #6056 is open for the same issue |
+| `fix-5976-bin-takes-turns` | Pull request #6072, open. Another contributor's earlier #6056 is open for the same issue, and 6072 says so |
 | `fix-5073-phone-cut` | Pull request #6070, open. Not tried with a real phone |
 
 A new commit on one of the three `fix-` branches with a pull request shows up in it. For one from the Mac, start a new branch from `upstream/main`, not from `mac-work`: one change each.
